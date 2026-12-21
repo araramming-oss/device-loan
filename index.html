@@ -315,6 +315,7 @@
 
       <div class="nav-section" id="navBulkSection">관리</div>
       <div class="nav-item" id="navBulkItem" onclick="showPage('bulk')"><span class="icon">📥</span> 일괄 입력/업로드</div>
+      <div class="nav-item" id="navLogItem" onclick="showPage('activity')"><span class="icon">🕘</span> 변경 기록</div>
     </nav>
     <div class="sidebar-foot">연결됨 · Supabase</div>
   </div>
@@ -662,6 +663,22 @@
               <button class="btn btn-success" onclick="saveQuickReturn()">반납 완료</button>
             </div>
           </div>
+        </div>
+      </div>
+
+      <!-- 변경 기록 -->
+      <div class="page" id="page-activity">
+        <div class="search-bar">
+          <input class="search-input" id="activitySearch" type="text" placeholder="기기, 대여자, 작업자, 내용 검색..." oninput="renderActivity()" />
+          <select id="activityAction" onchange="renderActivity()"><option value="">전체 작업</option></select>
+          <button class="btn btn-outline" onclick="loadActivity()">🔄 새로고침</button>
+        </div>
+        <div class="card">
+          <div class="table-wrap"><table>
+            <thead><tr><th>시각</th><th>작업자</th><th>작업</th><th>내용</th></tr></thead>
+            <tbody id="activityTable"></tbody>
+          </table></div>
+          <div class="mobile-cards" id="mobileActivityTable"></div>
         </div>
       </div>
 
@@ -1120,6 +1137,7 @@
       <div id="deviceHistoryContent"></div>
     </div>
     <div class="modal-footer">
+      <button class="btn btn-outline" id="deviceHistoryLogBtn">🕘 이 기기 변경 기록</button>
       <button class="btn btn-outline" onclick="closeModal('deviceHistoryModal')">닫기</button>
     </div>
   </div>
@@ -1277,6 +1295,7 @@ function applyRoleUI() {
     const bulkItem = document.getElementById('navBulkItem');
     if (bulkSection) bulkSection.style.display = 'none';
     if (bulkItem) bulkItem.style.display = 'none';
+    const logItem = document.getElementById('navLogItem'); if (logItem) logItem.style.display = 'none';
   }
 }
 
@@ -1288,6 +1307,33 @@ function q(v) { return String(v ?? '').replace(/\\/g,'\\\\').replace(/'/g,"\\'")
 // data-속성용 이스케이프
 function attr(v) { return String(v ?? '').replace(/&/g,'&amp;').replace(/"/g,'&quot;'); }
 
+// ── 변경 기록 ─────────────────────────────────────────────
+const LOG_LABELS = {
+  loan:   { borrower_name:'대여자', loan_date:'대여일', due_date:'반납예정일', status:'상태', return_date:'반납일', note:'비고' },
+  device: { name:'기기명', category:'종류', maker:'제조사', model:'모델명', label:'라벨번호', status:'상태', purchase_date:'구매일', warranty_date:'보증만료일', location:'위치', note:'비고' },
+  student:{ name:'이름', class_info:'학년/반', status:'상태' },
+  staff:  { role:'구분' },
+  room:   { name:'공간명', category:'종류', capacity:'수용인원', note:'비고' }
+};
+function actorName() { return currentUser ? (currentUser.name || currentUser.id) : '시스템'; }
+async function logAct(action, targetType, targetId, summary, detail, actor) {
+  try {
+    const { error } = await sb.from('activity_log').insert([{ actor: actor || actorName(), action, target_type: targetType, target_id: String(targetId ?? ''), summary, detail: detail || null }]);
+    if (error) console.warn('변경 기록 저장 실패:', error.message);
+  } catch (e) { console.warn('변경 기록 저장 실패:', e); }
+}
+function diffObj(before, after, labels) {
+  const ch = {};
+  Object.keys(after).forEach(k => {
+    const b = before?.[k] ?? '', a = after[k] ?? '';
+    if (String(b) !== String(a)) ch[labels[k] || k] = [String(b) || '-', String(a) || '-'];
+  });
+  return ch;
+}
+function diffText(ch) { return Object.entries(ch).map(([k, [b, a]]) => k + ': ' + b + ' → ' + a).join(', '); }
+function devLabel(id) { const d = allDevices.find(x => x.id === id) || allRooms.find(x => x.id === id); return d ? d.name + '(' + id + ')' : id; }
+function escHtml(v) { return String(v ?? '').replace(/[&<>]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;' }[c])); }
+
 // 대여번호: 항상 DB의 최대값 기준으로 새로 발급
 async function nextLoanId() {
   const { data } = await sb.from('loans').select('id');
@@ -1296,6 +1342,7 @@ async function nextLoanId() {
 }
 
 function openDeviceHistory(deviceId, deviceName) {
+  document.getElementById('deviceHistoryLogBtn').onclick = () => { closeModal('deviceHistoryModal'); openActivityFor(deviceId); };
   document.getElementById('deviceHistoryTitle').textContent = `📋 ${deviceName} 대여 이력`;
   const history = allLoans
     .filter(l => l.device_id === deviceId)
@@ -1351,6 +1398,7 @@ async function autoMarkOverdue() {
   if (stale.length) {
     const sids = stale.map(l => l.id);
     await sb.from('loans').update({ status: '반납완료' }).in('id', sids);
+    logAct('자동 보정', 'loan', sids.join(','), '반납일이 있는데 연체/대여중으로 남은 ' + sids.length + '건을 반납완료로 정리 (' + sids.join(', ') + ')', null, '시스템');
     allLoans = allLoans.map(l => sids.includes(l.id) ? { ...l, status: '반납완료' } : l);
   }
   const staleDeviceIds = [...new Set(stale.map(l => l.device_id))];
@@ -1358,8 +1406,8 @@ async function autoMarkOverdue() {
   // 1) 대여 기록: 기한 지난 대여중 -> 연체 / 기한이 남은 연체 -> 대여중
   const toOverdue = allLoans.filter(l => l.status === '대여중' && l.due_date && l.due_date < today).map(l => l.id);
   const toNormal  = allLoans.filter(l => l.status === '연체' && (!l.due_date || l.due_date >= today)).map(l => l.id);
-  if (toOverdue.length) await sb.from('loans').update({ status: '연체' }).in('id', toOverdue);
-  if (toNormal.length)  await sb.from('loans').update({ status: '대여중' }).in('id', toNormal);
+  if (toOverdue.length) { await sb.from('loans').update({ status: '연체' }).in('id', toOverdue); logAct('자동 연체 처리', 'loan', toOverdue.join(','), '반납예정일이 지나 연체로 변경 ' + toOverdue.length + '건 (' + toOverdue.join(', ') + ')', null, '시스템'); }
+  if (toNormal.length)  { await sb.from('loans').update({ status: '대여중' }).in('id', toNormal);  logAct('자동 보정', 'loan', toNormal.join(','), '반납예정일이 남아 있어 연체→대여중으로 정리 ' + toNormal.length + '건 (' + toNormal.join(', ') + ')', null, '시스템'); }
   allLoans = allLoans.map(l => toOverdue.includes(l.id) ? { ...l, status: '연체' } : toNormal.includes(l.id) ? { ...l, status: '대여중' } : l);
 
   // 2) 기기/공간 상태: 진행 중인 대여 기록 기준으로 보정
@@ -1423,7 +1471,7 @@ const pageTitles = {
   dashboard:'대시보드', devices:'전체 기기', notebooks:'노트북',
   tablets:'태블릿', tabletKo:'타블렛', webcams:'웹캠', monitors:'포터블모니터', others:'기타기기',
   loans:'대여현황', overdue:'연체현황', students:'학생 관리', staff:'교사·교직원 관리',
-  rooms:'실습실·특별실 관리', scan:'📷 바코드 스캔 — 빠른 대여/반납', bulk:'일괄 입력 / 업로드'
+  rooms:'실습실·특별실 관리', activity:'변경 기록', scan:'📷 바코드 스캔 — 빠른 대여/반납', bulk:'일괄 입력 / 업로드'
 };
 
 function showPage(page) {
@@ -1512,6 +1560,7 @@ function renderPage(page) {
   else if (page === 'staff') renderStaffTable(allStaff, 'staffTable');
   else if (page === 'rooms') renderRoomTable(allRooms, 'roomTable');
   else if (page === 'scan') initScanPage();
+  else if (page === 'activity') loadActivity();
 }
 
 // 7일 안에 반납 예정인 대여 (D-day 표시)
@@ -1536,6 +1585,53 @@ function renderDueSoon() {
       : '-';
     return `<tr><td>${dev?.name || l.device_id}</td><td>${l.borrower_name || '-'}</td><td style="white-space:nowrap">${l.due_date.slice(5)}${tag}</td><td style="white-space:nowrap">${btns}</td></tr>`;
   }).join('') + (soon.length > 8 ? `<tr><td colspan="4" style="text-align:center;padding:12px"><a href="#" onclick="showPage('loans');return false" style="color:var(--blue);font-weight:600;font-size:13px">외 ${soon.length-8}건 대여현황에서 보기 →</a></td></tr>` : '');
+}
+
+// ── 변경 기록 화면 ──
+let activityRows = [];
+function fmtTime(t) {
+  const d = new Date(t); const p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+function actionBadge(a) {
+  const cls = /삭제/.test(a) ? 'overdue' : /반납/.test(a) ? 'available' : /연장|연체|보정/.test(a) ? 'repair' : /등록|추가|올리기/.test(a) ? 'lent' : 'returned';
+  return '<span class="badge badge-' + cls + '">' + escHtml(a) + '</span>';
+}
+async function loadActivity() {
+  const tb = document.getElementById('activityTable'), mb = document.getElementById('mobileActivityTable');
+  if (!tb) return;
+  tb.innerHTML = '<tr><td colspan="4" class="loading">불러오는 중...</td></tr>';
+  const { data, error } = await sb.from('activity_log').select('*').order('created_at', { ascending: false }).limit(500);
+  if (error) {
+    activityRows = [];
+    const html = '<div class="empty"><div class="empty-icon">🛠️</div><p>변경 기록 표가 아직 없어요.<br>안내받은 SQL을 Supabase에서 한 번 실행해 주세요.<br><span style="font-size:12px">(' + escHtml(error.message) + ')</span></p></div>';
+    tb.innerHTML = '<tr><td colspan="4">' + html + '</td></tr>'; if (mb) mb.innerHTML = html;
+    return;
+  }
+  activityRows = data || [];
+  const sel = document.getElementById('activityAction'); const cur = sel.value;
+  const acts = [...new Set(activityRows.map(r => r.action))].sort();
+  sel.innerHTML = '<option value="">전체 작업</option>' + acts.map(a => '<option value="' + escHtml(a) + '"' + (a === cur ? ' selected' : '') + '>' + escHtml(a) + '</option>').join('');
+  renderActivity();
+}
+function renderActivity() {
+  const tb = document.getElementById('activityTable'), mb = document.getElementById('mobileActivityTable');
+  if (!tb) return;
+  const qv = (document.getElementById('activitySearch').value || '').trim().toLowerCase();
+  const act = document.getElementById('activityAction').value;
+  const rows = activityRows.filter(r => (!act || r.action === act) && (!qv || [r.actor, r.action, r.target_id, r.summary].some(v => (v || '').toLowerCase().includes(qv))));
+  if (!rows.length) {
+    const html = '<div class="empty"><div class="empty-icon">🕘</div><p>' + (activityRows.length ? '조건에 맞는 기록이 없어요' : '아직 기록이 없어요. 대여·반납·수정을 하면 여기에 쌓여요') + '</p></div>';
+    tb.innerHTML = '<tr><td colspan="4">' + html + '</td></tr>'; if (mb) mb.innerHTML = html;
+    return;
+  }
+  tb.innerHTML = rows.map(r => '<tr><td style="white-space:nowrap;color:var(--text-muted)">' + fmtTime(r.created_at) + '</td><td style="white-space:nowrap;font-weight:600">' + escHtml(r.actor || '-') + '</td><td>' + actionBadge(r.action) + '</td><td style="line-height:1.6">' + escHtml(r.summary || '') + '</td></tr>').join('');
+  if (mb) mb.innerHTML = '<div class="mobile-card-list" style="padding:12px">' + rows.map(r => '<div class="mobile-card"><div class="mobile-card-header"><div><div class="mobile-card-title" style="font-size:14px">' + escHtml(r.actor || '-') + '</div><div class="mobile-card-sub" style="font-family:inherit">' + fmtTime(r.created_at) + '</div></div>' + actionBadge(r.action) + '</div><div style="font-size:13.5px;line-height:1.6">' + escHtml(r.summary || '') + '</div></div>').join('') + '</div>';
+}
+function openActivityFor(id) {
+  showPage('activity');
+  document.getElementById('activitySearch').value = id;
+  renderActivity();
 }
 
 function toggleNavGroup(force) {
@@ -2052,6 +2148,7 @@ async function saveLoan() {
   if (isRoom) await sb.from('rooms').update({ status:'사용중' }).eq('id', deviceId);
   else await sb.from('devices').update({ status:'대여중' }).eq('id', deviceId);
   closeModal('loanModal');
+  logAct('대여 등록', 'loan', id, devLabel(deviceId) + ' → ' + borrowerName + '(' + borrowerId + '), 반납예정 ' + (dueDate || '-'), { device_id: deviceId, borrower_id: borrowerId, loan_date: loanDate, due_date: dueDate });
   showToast('대여 등록 완료! ✅', 'success');
   await loadAll(); renderPage(currentPage);
 }
@@ -2095,6 +2192,7 @@ async function confirmReturn() {
   if (isRoom) await sb.from('rooms').update({ status:'사용가능' }).eq('id', loan.device_id);
   else await sb.from('devices').update({ status:'대여가능' }).eq('id', loan.device_id);
   closeModal('returnModal');
+  logAct('반납', 'loan', loan.id, devLabel(loan.device_id) + ' ← ' + loan.borrower_name + ' (반납일 ' + returnDate + ', 처리 전 상태 ' + loan.status + ')', { return_date: returnDate, prev_status: loan.status });
   showToast('반납 처리 완료! ✅', 'success');
   await loadAll(); renderPage(currentPage); renderDashboard();
 }
@@ -2114,6 +2212,7 @@ async function saveDevice() {
   if (!id||!name) { showToast('기기ID와 기기명은 필수예요', 'error'); return; }
   const { error } = await sb.from('devices').insert([{ id, name, category: document.getElementById('devCategory').value, maker: document.getElementById('devMaker').value, model: document.getElementById('devModel').value, label: document.getElementById('devLabel').value, status: document.getElementById('devStatus').value, purchase_date: document.getElementById('devPurchase').value||null, warranty_date: document.getElementById('devWarranty').value||null, location: document.getElementById('devLocation').value||null, note: document.getElementById('devNote').value }]);
   if (error) { showToast('오류: '+error.message, 'error'); return; }
+  logAct('기기 추가', 'device', id, name + '(' + id + ') 추가');
   closeModal('deviceModal'); showToast('기기 추가 완료! ✅', 'success');
   await loadDevices(); renderPage(currentPage);
 }
@@ -2131,6 +2230,7 @@ async function saveStudent() {
   const finalId = id || 'TEMP-' + name;
   const { error } = await sb.from('students').insert([{ id: finalId, name, class_info: document.getElementById('stuClass').value.trim(), status: document.getElementById('stuStatus').value }]);
   if (error) { showToast('오류: '+error.message, 'error'); return; }
+  logAct('학생 추가', 'student', finalId, name + '(' + finalId + ') ' + document.getElementById('stuClass').value.trim() + ' 추가');
   closeModal('studentModal'); showToast('학생 추가 완료! ✅', 'success');
   await loadStudents(); renderPage(currentPage);
 }
@@ -2146,6 +2246,7 @@ async function saveStaff() {
   if (!name) { showToast('이름은 필수예요', 'error'); return; }
   const { error } = await sb.from('staff').insert([{ id: name, name, role: document.getElementById('stfRole').value }]);
   if (error) { showToast('오류: '+error.message, 'error'); return; }
+  logAct('교직원 추가', 'staff', name, name + ' 추가');
   closeModal('staffModal'); showToast('교직원 추가 완료! ✅', 'success');
   await loadStaff(); renderPage(currentPage);
 }
@@ -2162,6 +2263,7 @@ async function saveRoom() {
   const cap = document.getElementById('roomCapacity').value;
   const { error } = await sb.from('rooms').insert([{ id: name, name, category: document.getElementById('roomCategory').value, capacity: cap ? parseInt(cap) : null, status: '사용가능', note: document.getElementById('roomNote').value }]);
   if (error) { showToast('오류: '+error.message, 'error'); return; }
+  logAct('공간 추가', 'room', name, name + ' 추가');
   closeModal('roomModal'); showToast('공간 추가 완료! ✅', 'success');
   await loadRooms(); renderPage(currentPage);
 }
@@ -2179,6 +2281,11 @@ async function updateStudent() {
   const id = document.getElementById('editStuId').value;
   const { error } = await sb.from('students').update({ name: document.getElementById('editStuName').value.trim(), class_info: document.getElementById('editStuClass').value.trim(), status: document.getElementById('editStuStatus').value }).eq('id', id);
   if (error) { showToast('오류: '+error.message, 'error'); return; }
+  {
+    const b = allStudents.find(x => x.id === id);
+    const ch = diffObj(b, { name: document.getElementById('editStuName').value.trim(), class_info: document.getElementById('editStuClass').value.trim(), status: document.getElementById('editStuStatus').value }, LOG_LABELS.student);
+    if (Object.keys(ch).length) logAct('학생 수정', 'student', id, (b?.name || id) + ' · ' + diffText(ch), ch);
+  }
   closeModal('editStudentModal'); showToast('수정 완료! ✅', 'success');
   await loadStudents(); renderPage(currentPage);
 }
@@ -2194,6 +2301,11 @@ async function updateStaff() {
   const id = document.getElementById('editStfId').value;
   const { error } = await sb.from('staff').update({ role: document.getElementById('editStfRole').value }).eq('id', id);
   if (error) { showToast('오류: '+error.message, 'error'); return; }
+  {
+    const b = allStaff.find(x => x.id === id);
+    const ch = diffObj(b, { role: document.getElementById('editStfRole').value }, LOG_LABELS.staff);
+    if (Object.keys(ch).length) logAct('교직원 수정', 'staff', id, (b?.name || id) + ' · ' + diffText(ch), ch);
+  }
   closeModal('editStaffModal'); showToast('수정 완료! ✅', 'success');
   await loadStaff(); renderPage(currentPage);
 }
@@ -2260,6 +2372,23 @@ async function updateDevice() {
       await sb.from('devices').update({status:'대여중'}).eq('id', id);
     }
   }
+  {
+    const beforeD = allDevices.find(x => x.id === id);
+    const afterD = { name: document.getElementById('editDevName').value.trim(), category: document.getElementById('editDevCategory').value, maker: document.getElementById('editDevMaker').value.trim(), model: document.getElementById('editDevModel').value.trim(), label: document.getElementById('editDevLabel').value.trim(), status: devStatus, purchase_date: document.getElementById('editDevPurchase').value || '', warranty_date: document.getElementById('editDevWarranty').value || '', location: document.getElementById('editDevLocation').value || '', note: document.getElementById('editDevNote').value.trim() };
+    const ch = diffObj(beforeD, afterD, LOG_LABELS.device);
+    if (Object.keys(ch).length) logAct('기기 수정', 'device', id, devLabel(id) + ' · ' + diffText(ch), ch);
+    if (!['수리중','분실'].includes(devStatus) && borrowerId) {
+      if (loanId) {
+        const oldL = allLoans.find(x => x.id === loanId);
+        const lch = diffObj(oldL, { borrower_name: borrowerName, loan_date: loanDate || '', due_date: dueDate || '' }, LOG_LABELS.loan);
+        if (Object.keys(lch).length) logAct('대여 내역 수정', 'loan', loanId, devLabel(id) + ' · ' + diffText(lch) + ' [기기 수정 창]', lch);
+      } else {
+        logAct('대여 등록', 'loan', id, devLabel(id) + ' → ' + borrowerName + '(' + borrowerId + '), 반납예정 ' + (dueDate || '-') + ' [기기 수정 창]', { due_date: dueDate });
+      }
+    } else if (['수리중','분실'].includes(devStatus) && getActiveLoan(id)) {
+      logAct('반납', 'loan', getActiveLoan(id).id, devLabel(id) + ' · 기기 상태를 ' + devStatus + '(으)로 바꾸면서 대여 기록을 반납완료로 처리');
+    }
+  }
   closeModal('editDeviceModal'); showToast('수정 완료! ✅', 'success');
   await loadAll(); renderPageKeepFilter();
 }
@@ -2279,6 +2408,11 @@ async function updateRoom() {
   const cap = document.getElementById('editRoomCapacity').value;
   const { error } = await sb.from('rooms').update({ name: document.getElementById('editRoomName').value.trim(), category: document.getElementById('editRoomCategory').value, capacity: cap ? parseInt(cap) : null, note: document.getElementById('editRoomNote').value.trim() }).eq('id', id);
   if (error) { showToast('오류: '+error.message, 'error'); return; }
+  {
+    const b = allRooms.find(x => x.id === id);
+    const ch = diffObj(b, { name: document.getElementById('editRoomName').value.trim(), category: document.getElementById('editRoomCategory').value, capacity: cap ? parseInt(cap) : '', note: document.getElementById('editRoomNote').value.trim() }, LOG_LABELS.room);
+    if (Object.keys(ch).length) logAct('공간 수정', 'room', id, (b?.name || id) + ' · ' + diffText(ch), ch);
+  }
   closeModal('editRoomModal'); showToast('수정 완료! ✅', 'success');
   await loadRooms(); renderPage(currentPage);
 }
@@ -2426,6 +2560,7 @@ async function confirmExtendLoan() {
   await sb.from(table).update({ status: isRoom ? '사용중' : '대여중' }).eq('id', loan.device_id);
 
   closeModal('extendLoanModal');
+  logAct('연장', 'loan', loan.id, devLabel(loan.device_id) + ' · ' + loan.borrower_name + ' · 반납예정일 ' + (loan.due_date || '-') + ' → ' + newDue + ' (' + count + '회차, 처리 전 상태 ' + loan.status + ')', { from: loan.due_date, to: newDue, count });
   showToast('연장 완료! 새 반납예정일 ' + newDue + ' 📅', 'success');
   extendTargetLoanId = null;
   await loadAll(); renderPage(currentPage); renderDashboard();
@@ -2444,6 +2579,12 @@ async function updateLoan() {
   const table = isRoom ? 'rooms' : 'devices';
   const newStatus = status==='반납완료' ? (isRoom?'사용가능':'대여가능') : status==='대여중' ? (isRoom?'사용중':'대여중') : status;
   await sb.from(table).update({status: newStatus}).eq('id', deviceId);
+  {
+    const beforeL = allLoans.find(x => x.id === id);
+    const afterL = { borrower_name: borrowerName, loan_date: document.getElementById('editLoanDate').value || '', due_date: document.getElementById('editLoanDueDate').value || '', status, return_date: returnDateVal || '', note: document.getElementById('editLoanNote').value };
+    const ch = diffObj(beforeL, afterL, LOG_LABELS.loan);
+    if (Object.keys(ch).length) logAct('대여 내역 수정', 'loan', id, devLabel(deviceId) + ' · ' + diffText(ch), ch);
+  }
   closeModal('editLoanModal'); showToast('수정 완료! ✅', 'success');
   await loadAll(); renderPage(currentPage);
 }
@@ -2467,6 +2608,7 @@ async function promoteGrades() {
   let fail = 0;
   for (const { s, next } of up) { const { error } = await sb.from('students').update({ class_info: next }).eq('id', s.id); if (error) fail++; }
   for (const s of grad) { const { error } = await sb.from('students').update({ status: '졸업' }).eq('id', s.id); if (error) fail++; }
+  logAct('학년 올리기', 'student', '', '진급 ' + up.length + '명, 졸업 ' + grad.length + '명' + (fail ? ', 실패 ' + fail + '건' : ''));
   showToast('학년 올리기 완료: 진급 ' + (up.length - 0) + '명, 졸업 ' + grad.length + '명' + (fail ? ' (실패 ' + fail + '건)' : ''), fail ? 'error' : 'success');
   await loadStudents(); renderPage('students');
 }
@@ -2491,16 +2633,18 @@ async function bulkDelete(type) {
   const table = type === 'student' ? 'students' : 'staff';
   let success = 0, fail = 0;
   for (const id of ids) { const { error } = await sb.from(table).delete().eq('id', id); if (error) fail++; else success++; }
+  logAct(type === 'student' ? '학생 일괄 삭제' : '교직원 일괄 삭제', type, ids.join(','), success + '명 삭제 (' + ids.slice(0,5).join(', ') + (ids.length > 5 ? ' 외' : '') + ')');
   showToast(`✅ ${success}명 삭제 완료${fail > 0 ? ` (${fail}명 실패)` : ''}`, 'success');
   if (type === 'student') { await loadStudents(); renderPage('students'); }
   else { await loadStaff(); renderPage('staff'); }
 }
-async function deleteStudent(id) { if (!confirm('정말 삭제하시겠어요?')) return; await sb.from('students').delete().eq('id', id); showToast('삭제 완료', 'success'); await loadStudents(); renderPage(currentPage); }
-async function deleteStaff(id) { if (!confirm('정말 삭제하시겠어요?')) return; await sb.from('staff').delete().eq('id', id); showToast('삭제 완료', 'success'); await loadStaff(); renderPage(currentPage); }
+async function deleteStudent(id) { if (!confirm('정말 삭제하시겠어요?')) return; await sb.from('students').delete().eq('id', id); logAct('학생 삭제', 'student', id, (allStudents.find(x => x.id === id)?.name || id) + '(' + id + ') 삭제'); showToast('삭제 완료', 'success'); await loadStudents(); renderPage(currentPage); }
+async function deleteStaff(id) { if (!confirm('정말 삭제하시겠어요?')) return; await sb.from('staff').delete().eq('id', id); logAct('교직원 삭제', 'staff', id, id + ' 삭제'); showToast('삭제 완료', 'success'); await loadStaff(); renderPage(currentPage); }
 async function deleteDevice(id) {
   if (!confirm(`기기 "${id}"를 삭제하시겠어요?`)) return;
   const { error } = await sb.from('devices').delete().eq('id', id);
   if (error) { showToast('오류: ' + error.message, 'error'); return; }
+  logAct('기기 삭제', 'device', id, devLabel(id) + ' 삭제', allDevices.find(x => x.id === id) || null);
   showToast('기기 삭제 완료', 'success'); await loadDevices(); renderPage(currentPage);
 }
 async function deleteLoan(loanId, deviceId, status) {
@@ -2511,9 +2655,11 @@ async function deleteLoan(loanId, deviceId, status) {
     const isRoom = allRooms.some(r => r.id === deviceId);
     await sb.from(isRoom ? 'rooms' : 'devices').update({ status: isRoom ? '사용가능' : '대여가능' }).eq('id', deviceId);
   }
+  { const lo = allLoans.find(x => String(x.id) === String(loanId));
+    logAct('대여 내역 삭제', 'loan', loanId, devLabel(deviceId) + ' · ' + (lo?.borrower_name || '-') + ' · 대여일 ' + (lo?.loan_date || '-') + ' · 상태 ' + (lo?.status || status), lo || null); }
   showToast('삭제 완료', 'success'); await loadAll(); renderPage(currentPage);
 }
-async function deleteRoom(id) { if (!confirm(`공간 "${id}"를 삭제하시겠어요?`)) return; await sb.from('rooms').delete().eq('id', id); showToast('삭제 완료', 'success'); await loadRooms(); renderPage(currentPage); }
+async function deleteRoom(id) { if (!confirm(`공간 "${id}"를 삭제하시겠어요?`)) return; await sb.from('rooms').delete().eq('id', id); logAct('공간 삭제', 'room', id, id + ' 삭제'); showToast('삭제 완료', 'success'); await loadRooms(); renderPage(currentPage); }
 
 function downloadNoticeExcel() {
   const today = new Date(); today.setHours(0,0,0,0);
@@ -2791,6 +2937,7 @@ async function insertBulkRows(type, rows, resultId) {
   for (const rec of records) { const { error } = await sb.from(table).upsert(rec); if (error) fail++; else success++; }
   const msg = `✅ ${success}건 등록 완료${fail > 0 ? ` (${fail}건 실패)` : ''}`;
   if (resultId) document.getElementById(resultId).textContent = msg;
+  logAct('일괄 등록', 'bulk', type, ({device:'기기',student:'학생',staff:'교직원'}[type] || type) + ' ' + msg);
   showToast(msg, 'success'); await loadAll();
 }
 
@@ -2810,6 +2957,7 @@ async function insertBulkLoans(records) {
     else { await sb.from('devices').update({ status:'대여중' }).eq('id', rec.deviceId); success++; }
   }
   const msg = `✅ ${success}건 등록${skip>0?' ('+skip+'건 중복 skip)':''}${fail>0?' ('+fail+'건 실패)':''}`;
+  logAct('일괄 등록', 'bulk', 'loan', '대여 내역 ' + msg);
   showToast(msg, 'success'); await loadAll();
 }
 
@@ -2930,6 +3078,7 @@ async function saveQuickLoan() {
   const isRoom = allRooms.some(r=>r.id===quickLoanDeviceId);
   if (isRoom) await sb.from('rooms').update({status:'사용중'}).eq('id', quickLoanDeviceId);
   else await sb.from('devices').update({status:'대여중'}).eq('id', quickLoanDeviceId);
+  logAct('대여 등록', 'loan', id, devLabel(quickLoanDeviceId) + ' → ' + borrowerName + '(' + borrowerId + '), 반납예정 ' + dueDate + ' [빠른 대여]', { device_id: quickLoanDeviceId, borrower_id: borrowerId, due_date: dueDate });
   showToast('대여 등록 완료! ✅', 'success');
   await loadAll();
   document.getElementById('quickLoanPanel').style.display = 'none';
@@ -2944,6 +3093,7 @@ async function saveQuickReturn() {
   const isRoom = allRooms.some(r=>r.id===loan?.device_id);
   if (isRoom) await sb.from('rooms').update({status:'사용가능'}).eq('id', loan.device_id);
   else await sb.from('devices').update({status:'대여가능'}).eq('id', loan?.device_id);
+  logAct('반납', 'loan', quickReturnLoanId, devLabel(loan?.device_id) + ' ← ' + (loan?.borrower_name || '-') + ' (반납일 ' + returnDate + ') [빠른 반납]', { return_date: returnDate, prev_status: loan?.status });
   showToast('반납 완료! ✅', 'success');
   await loadAll();
   document.getElementById('quickReturnPanel').style.display = 'none';
